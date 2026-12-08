@@ -285,6 +285,184 @@ Board importAsc(const fs::path& input) {
     return board;
 }
 
+std::vector<std::string> brdTokens(const std::string& line) {
+    return tokens(line);
+}
+
+int brdInt(const std::vector<std::string>& fields, size_t index, const std::string& context) {
+    if (index >= fields.size()) throw std::runtime_error("Invalid BRD " + context + " record.");
+    char* end = nullptr;
+    const long value = std::strtol(fields[index].c_str(), &end, 10);
+    if (end == fields[index].c_str() || *end != '\0') {
+        throw std::runtime_error("Invalid integer in BRD " + context + " record.");
+    }
+    return static_cast<int>(value);
+}
+
+std::vector<std::string> decodeBrdLines(const fs::path& path, bool& encoded) {
+    auto bytes = fz_import_detail::readBytes(path);
+    encoded = bytes.size() >= 4 && bytes[0] == 0x23 && bytes[1] == 0xe2 && bytes[2] == 0x63 && bytes[3] == 0x28;
+    if (encoded) {
+        for (auto& byte : bytes) {
+            if (byte != '\r' && byte != '\n' && byte != 0) {
+                const int value = byte;
+                byte = static_cast<std::uint8_t>(~(((value >> 6) & 3) | (value << 2)));
+            }
+        }
+    }
+    std::string text(bytes.begin(), bytes.end());
+    std::istringstream stream(text);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(stream, line)) lines.push_back(line);
+    return lines;
+}
+
+Board importBrd(const fs::path& path) {
+    bool encoded = false;
+    const auto lines = decodeBrdLines(path, encoded);
+    bool brd2 = false;
+    for (const auto& sourceLine : lines) {
+        const auto line = trim(sourceLine);
+        if (line.rfind("BRDOUT:", 0) == 0 && line.find("NETS:") == std::string::npos) {
+            brd2 = true;
+            break;
+        }
+    }
+
+    Board board;
+    std::vector<std::string> nets;
+    std::vector<Pin> brd2Pins;
+    std::vector<size_t> pinParts;
+    std::vector<int> partStarts;
+    size_t section = 0;
+    int expectedFormat = -1;
+    int expectedParts = -1;
+    int expectedPins = -1;
+    int expectedNails = -1;
+    double maxY = 0.0;
+
+    for (const auto& sourceLine : lines) {
+        const auto line = trim(sourceLine);
+        if (line.empty()) continue;
+        if (brd2) {
+            if (line.rfind("BRDOUT:", 0) == 0) {
+                const auto fields = brdTokens(line.substr(7));
+                expectedFormat = brdInt(fields, 0, "BRDOUT");
+                if (fields.size() >= 3) maxY = brdInt(fields, 2, "BRDOUT");
+                section = 1;
+                continue;
+            }
+            if (line.rfind("NETS:", 0) == 0) { expectedNails = -1; section = 2; continue; }
+            if (line.rfind("PARTS:", 0) == 0) { section = 3; continue; }
+            if (line.rfind("PINS:", 0) == 0) { section = 4; continue; }
+            if (line.rfind("NAILS:", 0) == 0) { section = 5; continue; }
+        } else {
+            if (line == "str_length:" || line == "var_data:" || line == "Format:" || line == "format:" ||
+                line == "Parts:" || line == "Pins1:" || line == "Pins:" || line == "Pins2:" || line == "Nails:") {
+                if (line == "var_data:") section = 2;
+                else if (line == "Format:" || line == "format:") section = 3;
+                else if (line == "Parts:" || line == "Pins1:") section = 4;
+                else if (line == "Pins:" || line == "Pins2:") section = 5;
+                else if (line == "Nails:") section = 6;
+                continue;
+            }
+        }
+
+        auto fields = brdTokens(line);
+        if (brd2 && section == 1 && fields.size() >= 2) {
+            board.outline.push_back({brdInt(fields, 0, "outline") * 0.0254, -brdInt(fields, 1, "outline") * 0.0254});
+        } else if (brd2 && section == 2 && fields.size() >= 2) {
+            const int id = brdInt(fields, 0, "net");
+            if (id >= static_cast<int>(nets.size())) nets.resize(static_cast<size_t>(id + 1));
+            nets[static_cast<size_t>(id)] = fields[1];
+        } else if (brd2 && section == 3) {
+            if (fields.size() < 7) throw std::runtime_error("Invalid BRD PARTS record.");
+            Component component;
+            component.reference = normalizeReference(fields[0]);
+            const int side = brdInt(fields, 6, "part");
+            component.bottom = side == 2;
+            double y1 = brdInt(fields, 2, "part") * 0.0254;
+            double y2 = brdInt(fields, 4, "part") * 0.0254;
+            if (component.bottom) {
+                y1 = maxY * 0.0254 - y1;
+                y2 = maxY * 0.0254 - y2;
+            }
+            component.position = {
+                (brdInt(fields, 1, "part") + brdInt(fields, 3, "part")) * 0.5 * 0.0254,
+                -(y1 + y2) * 0.5
+            };
+            component.hasPlacement = true;
+            board.components.push_back(std::move(component));
+            partStarts.push_back(brdInt(fields, 5, "part"));
+        } else if (brd2 && section == 4) {
+            if (fields.size() < 4) throw std::runtime_error("Invalid BRD PINS record.");
+            Pin pin;
+            double x = brdInt(fields, 0, "pin") * 0.0254;
+            double y = brdInt(fields, 1, "pin") * 0.0254;
+            const int side = brdInt(fields, 3, "pin");
+            if (side != 1) y = maxY * 0.0254 - y;
+            pin.position = {x, -y};
+            const int netId = brdInt(fields, 2, "pin");
+            if (netId >= 0 && netId < static_cast<int>(nets.size())) pin.net = nets[static_cast<size_t>(netId)];
+            pin.number = std::to_string(brd2Pins.size() + 1);
+            brd2Pins.push_back(std::move(pin));
+        } else if (brd2 && section == 5) {
+            if (fields.size() < 5) throw std::runtime_error("Invalid BRD NAILS record.");
+            Nail nail;
+            nail.probe = fields[0];
+            const int side = brdInt(fields, 4, "nail");
+            double y = brdInt(fields, 2, "nail") * 0.0254;
+            if (side != 1) y = maxY * 0.0254 - y;
+            nail.position = {brdInt(fields, 1, "nail") * 0.0254, -y};
+            const int netId = brdInt(fields, 3, "nail");
+            if (netId >= 0 && netId < static_cast<int>(nets.size())) nail.net = nets[static_cast<size_t>(netId)];
+            nail.bottom = side != 1;
+            board.nails.push_back(std::move(nail));
+        } else if (!brd2 && section == 2) {
+            expectedFormat = brdInt(fields, 0, "counts");
+            expectedParts = brdInt(fields, 1, "counts");
+            expectedPins = brdInt(fields, 2, "counts");
+            expectedNails = brdInt(fields, 3, "counts");
+        } else if (!brd2 && section == 3 && fields.size() >= 2) {
+            board.outline.push_back({brdInt(fields, 0, "outline") * 0.0254, -brdInt(fields, 1, "outline") * 0.0254});
+        } else if (!brd2 && section == 4 && fields.size() >= 3) {
+            Component component;
+            component.reference = normalizeReference(fields[0]);
+            const int type = brdInt(fields, 1, "part");
+            component.bottom = type == 2 || type >= 8;
+            board.components.push_back(std::move(component));
+        } else if (!brd2 && section == 5 && fields.size() >= 5) {
+            const int part = brdInt(fields, 3, "pin");
+            if (part <= 0 || part > static_cast<int>(board.components.size())) continue;
+            Pin pin;
+            pin.position = {brdInt(fields, 0, "pin") * 0.0254, -brdInt(fields, 1, "pin") * 0.0254};
+            pin.number = fields[2];
+            pin.net = fields[4];
+            board.components[static_cast<size_t>(part - 1)].pins.push_back(std::move(pin));
+        } else if (!brd2 && section == 6 && fields.size() >= 5) {
+            Nail nail;
+            nail.probe = fields[0];
+            nail.position = {brdInt(fields, 1, "nail") * 0.0254, -brdInt(fields, 2, "nail") * 0.0254};
+            nail.bottom = brdInt(fields, 3, "nail") != 1;
+            nail.net = fields[4];
+            board.nails.push_back(std::move(nail));
+        }
+    }
+
+    if (brd2) {
+        if (board.components.empty() || board.nails.empty()) throw std::runtime_error("BRD file contains no usable parts or nails.");
+        for (size_t i = 0; i < board.components.size(); ++i) {
+            const size_t start = i < partStarts.size() ? static_cast<size_t>(std::max(0, partStarts[i])) : 0;
+            const size_t end = i + 1 < partStarts.size() ? static_cast<size_t>(std::max(0, partStarts[i + 1])) : brd2Pins.size();
+            if (start < end && start < brd2Pins.size()) board.components[i].pins = std::vector<Pin>(brd2Pins.begin() + start,
+                brd2Pins.begin() + std::min(end, brd2Pins.size()));
+        }
+    }
+    if (board.outline.empty()) throw std::runtime_error("BRD file contains no board outline.");
+    return board;
+}
+
 std::string quote(const std::string& value) {
     std::string result = "\"";
     for (const char ch : value) {
@@ -684,8 +862,8 @@ void writeProject(const fs::path& outputPath) {
 }
 
 void printUsage() {
-    std::cout << "Usage: fz2kicad <ASC file, FZ file, or directory> [output.kicad_pcb] [--fz-key \"0x..., ...\"]\n"
-              << "Imports OpenBoardView ASC bundles or FZ files into KiCad PCB and schematic formats.\n"
+    std::cout << "Usage: fz2kicad <ASC directory, FZ file, or BRD file> [output.kicad_pcb] [--fz-key \"0x..., ...\"]\n"
+              << "Imports OpenBoardView ASC, FZ, and BRD files into KiCad PCB and schematic formats.\n"
               << "Encrypted FZ files use the built-in key when possible; other keys can be supplied with --fz-key.\n";
 }
 
@@ -720,7 +898,8 @@ int main(int argc, char* argv[]) {
 
         const fs::path input = fs::u8path(positional[0]);
         const bool isFz = !fs::is_directory(input) && lower(input.extension().string()) == ".fz";
-        const auto board = isFz ? importFz(input, fzKeyText) : importAsc(input);
+        const bool isBrd = !fs::is_directory(input) && lower(input.extension().string()) == ".brd";
+        const auto board = isFz ? importFz(input, fzKeyText) : (isBrd ? importBrd(input) : importAsc(input));
         fs::path output;
         if (positional.size() == 2) {
             output = fs::u8path(positional[1]);

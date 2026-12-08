@@ -22,9 +22,9 @@ If the output path is omitted, the converter creates a `.kicad_pcb` file beside 
 
 ## Current scope and limitations
 
-- Imported input formats: OpenBoardView-style `FORMAT.ASC`/`PINS.ASC`/`NAILS.ASC` bundles and `.FZ` files.
+- Imported input formats: OpenBoardView-style `FORMAT.ASC`/`PINS.ASC`/`NAILS.ASC` bundles, `.FZ` files, and text BRD/BRD2 boardviews.
 - Encrypted `.FZ` input uses a built-in OpenBoardView-compatible key when applicable; supply `--fz-key` for boards encrypted with another key. Plaintext `.FZ` files are imported without a key. Component references, pins, nets, test points, and available part descriptions are mapped; graphical data is not exported.
-- Other OpenBoardView formats (such as BRD, BDV, GenCAD, and XZZPCB) are not yet supported.
+- Text BRD2 and legacy text BRD variants are supported. Eagle XML `.brd` files, binary proprietary `.brd` variants, BDV, GenCAD, and XZZPCB are not yet supported.
 - Schematic output is a connectivity map: each part is represented by a generated box symbol with its available pin numbers/names, and matching global labels connect pins assigned to the same source net. When available, component locations from FZ records or ASC `Parts.asc` are used at 10× the board-coordinate scale, matching ASC-Kicad's placement convention; otherwise symbols are arranged automatically. Component centers retain those placements; if generated pin anchors would overlap, the corresponding synthetic symbol pins are nudged by the minimum 0.0001 mm increments to prevent unintended electrical shorts. Since boardviews do not provide logical symbol types or circuit intent, generated pins are passive and this is not a reconstructed functional schematic. Large boards may extend beyond the A0 page; use KiCad's Zoom to Objects to view the full drawing.
 - The converter does not synthesize missing copper tracks or exact component-body geometry. Many boardview files do not contain that information.
 - ASC files without explicit units default to inches, matching OpenBoardView's ASC importer. Header labels for inches, mils/thou, and millimeters are honored.
